@@ -2,7 +2,7 @@
 // Caches the app shell so the site opens (with cached content) even offline,
 // while always trying the network first so live data (results, FAQ, etc.) stays fresh.
 
-const CACHE_NAME = "tt-cache-v2";
+const CACHE_NAME = "tt-cache-v3";
 const APP_SHELL = [
   "./index.html",
   "./compititions/index.html",
@@ -15,12 +15,13 @@ const APP_SHELL = [
   "./icon-192.png",
   "./icon-512.png",
   "./script.js",
+  "./style.css",
   "./firebase-config.js"
 ];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
+    caches.open(CACHE_NAME).then((cache) => Promise.allSettled(APP_SHELL.map((u) => cache.add(u)))).catch(() => {})
   );
   self.skipWaiting();
 });
@@ -43,8 +44,7 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(req)
       .then((res) => {
-        const resClone = res.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(req, resClone));
+        if (res.ok) { const resClone = res.clone(); caches.open(CACHE_NAME).then((cache) => cache.put(req, resClone)); }
         return res;
       })
       .catch(() => caches.match(req).then((cached) => cached || caches.match("./index.html")))
