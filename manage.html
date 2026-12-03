@@ -243,6 +243,7 @@
         </div>
 
         <button id="sch-save-btn" class="btn-primary w-full py-3 rounded-lg">Save Schedule &amp; Groups</button>
+        <button id="sch-pdf-btn" type="button" class="btn-secondary w-full py-3 rounded-lg">📄 Download PDF (Participants + Groups + Timing)</button>
         <button id="sch-clear-btn" type="button" class="w-full py-2 rounded-lg text-sm" style="color:var(--cube-red); border:1px solid rgba(255,255,255,0.1);">Clear All (naye competition ke liye)</button>
         <p id="sch-save-msg" class="text-sm hidden"></p>
       </div>
@@ -1165,6 +1166,155 @@
         ptShow(msg, "Clear ho gaya.", true);
       } catch (err) { ptShow(msg, "Error: " + err.message, false); }
     });
+
+
+    // ============================================
+    // One-click PDF: Participants + Event-wise Groups + Timings
+    // (real text tables, so PDF -> Word conversion keeps tables editable)
+    // ============================================
+    function pdfLoadScript(src) {
+      return new Promise((res, rej) => {
+        const el = document.createElement("script");
+        el.src = src; el.onload = res;
+        el.onerror = () => rej(new Error("Library load nahi hui (internet check karo): " + src));
+        document.head.appendChild(el);
+      });
+    }
+    async function pdfEnsureLibs() {
+      if (!window.jspdf) await pdfLoadScript("https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js");
+      if (!window.jspdf.jsPDF.API.autoTable) await pdfLoadScript("https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js");
+    }
+    const pdfFmtTime = t => {
+      if (!t) return "";
+      const [h, m] = t.split(":").map(Number);
+      return `${((h + 11) % 12) + 1}:${String(m).padStart(2, "0")} ${h >= 12 ? "PM" : "AM"}`;
+    };
+    const pdfFmtDate = d => {
+      if (!d) return "";
+      const [y, m, dd] = d.split("-").map(Number);
+      if (!y) return d;
+      return new Date(y, m - 1, dd).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+    };
+    const pdfRange = (s, e) => (s && e) ? `${pdfFmtTime(s)} - ${pdfFmtTime(e)}` : pdfFmtTime(s || e);
+
+    async function downloadPdf() {
+      const msg = document.getElementById("sch-save-msg");
+      const btn = document.getElementById("sch-pdf-btn");
+      const oldLabel = btn.textContent;
+      btn.disabled = true; btn.textContent = "PDF ban raha hai...";
+      try {
+        await pdfEnsureLibs();
+        const pdf = new window.jspdf.jsPDF({ unit: "pt", format: "a4" });
+        const PW = pdf.internal.pageSize.getWidth(), PH = pdf.internal.pageSize.getHeight(), M = 40;
+        const title = document.getElementById("title").value.trim() || "Competition";
+        const metaLine = [document.getElementById("date").value.trim(), document.getElementById("mode").value.trim()].filter(Boolean).join("   |   ");
+        const HEAD = { fillColor: [16, 18, 24], textColor: 255, fontStyle: "bold" };
+        const BAND = { fillColor: [226, 229, 236], textColor: 20, fontStyle: "bold" };
+        const tableBase = { margin: { left: M, right: M, bottom: 50 }, styles: { fontSize: 10, cellPadding: 5, lineColor: [200, 203, 210], lineWidth: 0.5, textColor: 20 }, headStyles: HEAD, theme: "grid" };
+
+        const pageHead = (text, sub) => {
+          pdf.setFont("helvetica", "bold"); pdf.setFontSize(20); pdf.setTextColor(16, 18, 24);
+          pdf.text(text, M, 52);
+          pdf.setFont("helvetica", "normal"); pdf.setFontSize(10); pdf.setTextColor(100);
+          if (sub) pdf.text(sub, M, 70);
+          pdf.setTextColor(20);
+          return 88;
+        };
+        const sub = (text, y) => {
+          if (y > PH - 120) { pdf.addPage(); y = 52; }
+          pdf.setFont("helvetica", "bold"); pdf.setFontSize(13); pdf.setTextColor(16, 18, 24);
+          pdf.text(text, M, y); pdf.setTextColor(20);
+          return y + 8;
+        };
+
+        // ---- Page 1: title + schedule
+        let y = pageHead(title, metaLine);
+        if (schList.length) {
+          y = sub("Schedule", y + 6);
+          pdf.autoTable({ ...tableBase, startY: y,
+            head: [["Date", "Time", "Activity"]],
+            body: schList.map(s => [pdfFmtDate(s.date), pdfRange(s.start, s.end), s.title || ""]) });
+          y = pdf.lastAutoTable.finalY + 24;
+        } else {
+          pdf.setFontSize(10); pdf.text("Schedule abhi add nahi hua.", M, y + 10);
+        }
+
+        // ---- Participants list
+        const people = ptClean();
+        pdf.addPage();
+        y = pageHead("Participants List", `Total competitors: ${people.length}`);
+        if (people.length) {
+          pdf.autoTable({ ...tableBase, startY: y,
+            head: [["#", "Name", "Registered Events"]],
+            body: people.map((p, i) => [i + 1, p.name, p.events.join(", ")]),
+            columnStyles: { 0: { cellWidth: 30 }, 1: { cellWidth: 170 } } });
+        } else {
+          pdf.setFontSize(10); pdf.text("Abhi koi participant nahi hai.", M, y + 10);
+        }
+
+        // ---- One page-set per event
+        const events = [];
+        const seenEv = new Set();
+        [...ptAllEvents(), ...grpList.map(g => g.event)].forEach(e => {
+          const k = slugify(e);
+          if (k && !seenEv.has(k)) { seenEv.add(k); events.push(e.trim()); }
+        });
+
+        events.forEach(ev => {
+          const k = slugify(ev);
+          const evPeople = grpPeople(ev);
+          const groups = grpList.filter(g => slugify(g.event) === k && (g.name || "").trim());
+          if (!evPeople.length && !groups.length) return;
+
+          pdf.addPage();
+          let yy = pageHead(ev, `${evPeople.length} participants` + (groups.length ? `   |   ${groups.length} groups` : ""));
+
+          const rounds = [...new Set(groups.map(g => (g.round || "").trim()))];
+          if (!rounds.length) rounds.push("");
+
+          rounds.forEach(rk => {
+            const gs = groups.filter(g => (g.round || "").trim() === rk);
+            const body = [];
+            const assigned = new Set();
+            gs.forEach(g => {
+              const d = pdfFmtDate(g.date), t = pdfRange(g.start, g.end);
+              const info = [d, t].filter(Boolean).join("  |  ");
+              body.push([{ content: `${g.name}${info ? "   -   " + info : ""}   (${g.members.length} participants)`, colSpan: 5, styles: BAND }]);
+              if (!g.members.length) body.push([{ content: "Abhi koi assign nahi hua", colSpan: 5, styles: { fontStyle: "italic", textColor: 120 } }]);
+              g.members.forEach((m, i) => { assigned.add(nameKey(m)); body.push([i + 1, m, g.name, d, t]); });
+            });
+            const rest = evPeople.filter(p => !assigned.has(nameKey(p.name)));
+            if (rest.length) {
+              body.push([{ content: gs.length ? "Kisi group me assign nahi" : "Participants (groups abhi bane nahi)", colSpan: 5, styles: BAND }]);
+              rest.forEach((p, i) => body.push([i + 1, p.name, "-", "", ""]));
+            }
+            if (rk) yy = sub(rk, yy + 4);
+            pdf.autoTable({ ...tableBase, startY: yy,
+              head: [["#", "Name", "Group", "Date", "Time"]],
+              body,
+              columnStyles: { 0: { cellWidth: 30 }, 2: { cellWidth: 90 } } });
+            yy = pdf.lastAutoTable.finalY + 24;
+          });
+        });
+
+        // ---- footer on every page
+        const n = pdf.getNumberOfPages();
+        for (let i = 1; i <= n; i++) {
+          pdf.setPage(i);
+          pdf.setFont("helvetica", "normal"); pdf.setFontSize(8); pdf.setTextColor(130);
+          pdf.text(`${title}  |  Page ${i} of ${n}`, PW / 2, PH - 22, { align: "center" });
+        }
+
+        pdf.save((slugify(title) || "competition") + "-groups.pdf");
+        ptShow(msg, "PDF download ho gaya.", true);
+      } catch (err) {
+        console.error(err);
+        ptShow(msg, "PDF error: " + err.message, false);
+      } finally {
+        btn.disabled = false; btn.textContent = oldLabel;
+      }
+    }
+    document.getElementById("sch-pdf-btn").addEventListener("click", downloadPdf);
 
     // ============================================
     // Results management
